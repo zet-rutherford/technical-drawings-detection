@@ -203,7 +203,7 @@ with gr.Blocks(title="Technical Drawing Detection") as demo:
         with gr.Row():
             no_vlm = gr.Checkbox(
                 label="Skip VLM",
-                value=False,
+                value=True,
                 info="Skip VLM verification, use detection results only.",
             )
             api_key = gr.Textbox(
