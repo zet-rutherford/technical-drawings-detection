@@ -8,13 +8,31 @@ import numpy as np
 import gradio as gr
 
 from part_detector_hog import (
-    load_cv2, hog_stage, vlm_stage, draw_results, print_table,
+    hog_stage,
+    vlm_stage as hog_vlm_stage,
+    draw_results as hog_draw_results,
 )
+from part_detector_tm import (
+    tm_stage,
+    vlm_stage as tm_vlm_stage,
+    draw_results as tm_draw_results,
+)
+
+
+def smart_cliff(sc, decay=0.52, min_gap=0.28):
+    if not sc:
+        return 0
+    above = [s for s in sc if s >= sc[0] * decay]
+    for k in range(len(above) - 1):
+        if (above[k] - above[k + 1]) / (above[k] + 1e-6) >= min_gap:
+            return k + 1
+    return len(above)
 
 
 def detect(
     base_image,
     ref_image,
+    mode,
     wide_thr,
     nms_iou,
     top_k,
@@ -26,16 +44,14 @@ def detect(
     if base_image is None or ref_image is None:
         return None, "Please upload both Base image and Reference image."
 
-    # Gradio returns numpy RGB -> convert to BGR for OpenCV
     base_img = cv2.cvtColor(base_image, cv2.COLOR_RGB2BGR)
     ref_img = cv2.cvtColor(ref_image, cv2.COLOR_RGB2BGR)
 
-    # Check API key when using VLM
     effective_key = api_key.strip() if api_key else os.environ.get("GEMINI_API_KEY", "")
     if not no_vlm and not effective_key:
         return None, (
             "[ERROR] Gemini API key required for VLM verification.\n"
-            "Enter an API key or enable 'HOG only (skip VLM)'."
+            "Enter an API key or enable 'Skip VLM'."
         )
 
     logs = []
@@ -43,43 +59,48 @@ def detect(
     def log(msg):
         logs.append(msg)
 
+    use_hog = (mode == "HOG (Sliding Window)")
+    mode_label = "HOG" if use_hog else "TM"
+
     t_total = time.time()
 
-    # Stage 1: HOG
-    log(f"[HOG] Starting detection...")
-    log(f"  wide_thr={wide_thr}, nms_iou={nms_iou}, top_k={top_k}, stride={stride}")
+    # Stage 1
+    log(f"[{mode_label}] Starting detection...")
+    log(f"  wide_thr={wide_thr}, nms_iou={nms_iou}, top_k={top_k}" +
+        (f", stride={stride}" if use_hog else ""))
     t1 = time.time()
-    boxes, scores, rw_b, rh_b = hog_stage(
-        base_img, ref_img,
-        wide_thr=wide_thr,
-        nms_iou=nms_iou,
-        top_k=int(top_k),
-    )
-    log(f"[HOG] Done — {len(boxes)} candidates ({time.time()-t1:.1f}s)")
+
+    if use_hog:
+        boxes, scores, rw_b, rh_b = hog_stage(
+            base_img, ref_img,
+            wide_thr=wide_thr,
+            nms_iou=nms_iou,
+            top_k=int(top_k),
+        )
+    else:
+        boxes, scores, rw_b, rh_b = tm_stage(
+            base_img, ref_img,
+            wide_thr=wide_thr,
+            nms_iou=nms_iou,
+            top_k=int(top_k),
+        )
+
+    log(f"[{mode_label}] Done — {len(boxes)} candidates ({time.time()-t1:.1f}s)")
 
     vlm_results = None
+    vlm_stage_fn = hog_vlm_stage if use_hog else tm_vlm_stage
+    draw_fn = hog_draw_results if use_hog else tm_draw_results
 
     if no_vlm:
-        # Smart cliff filter
-        def smart_cliff(sc, decay=0.52, min_gap=0.28):
-            if not sc:
-                return 0
-            above = [s for s in sc if s >= sc[0] * decay]
-            for k in range(len(above) - 1):
-                if (above[k] - above[k + 1]) / (above[k] + 1e-6) >= min_gap:
-                    return k + 1
-            return len(above)
-
         c = smart_cliff(scores)
         boxes = boxes[:c]
         scores = scores[:c]
-        log(f"[HOG] After cliff filter -> {len(boxes)} matches")
+        log(f"[{mode_label}] After cliff filter -> {len(boxes)} matches")
 
     elif boxes:
-        # Stage 2: VLM
         log(f"[VLM] Verifying {len(boxes)} candidates...")
         t2 = time.time()
-        boxes, scores, vlm_results = vlm_stage(
+        boxes, scores, vlm_results = vlm_stage_fn(
             base_img, ref_img, boxes, scores, rw_b, rh_b,
             api_key=effective_key,
         )
@@ -106,9 +127,8 @@ def detect(
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         output_path = f.name
 
-    draw_results(base_img, ref_img, boxes, scores, output_path, vlm_results)
+    draw_fn(base_img, ref_img, boxes, scores, output_path, vlm_results)
 
-    # Read back result image -> RGB for Gradio
     result_img = cv2.imread(output_path)
     result_rgb = cv2.cvtColor(result_img, cv2.COLOR_BGR2RGB)
     os.unlink(output_path)
@@ -116,13 +136,21 @@ def detect(
     return result_rgb, "\n".join(logs)
 
 
+def on_mode_change(mode):
+    """Update default wide_thr and stride visibility when mode changes."""
+    if mode == "HOG (Sliding Window)":
+        return gr.update(value=0.50), gr.update(visible=True)
+    else:
+        return gr.update(value=0.25), gr.update(visible=False)
+
+
 # -- Gradio UI ---------------------------------------------------------------
 
-with gr.Blocks(title="Part Detector HOG") as demo:
+with gr.Blocks(title="Technical Drawing Detection") as demo:
     gr.Markdown(
         "# Technical Drawing Detection\n"
         "Upload a **Base image** (full drawing) and a **Reference image** (part to find), "
-        "adjust parameters, then click **Detect**."
+        "choose a detection mode, adjust parameters, then click **Detect**."
     )
 
     with gr.Row():
@@ -139,12 +167,19 @@ with gr.Blocks(title="Part Detector HOG") as demo:
                 height=300,
             )
 
+    mode_radio = gr.Radio(
+        choices=["HOG (Sliding Window)", "Template Matching (TM)"],
+        value="HOG (Sliding Window)",
+        label="Detection Mode",
+        info="HOG uses shape/edge descriptors with sliding window. TM uses pixel-level template matching.",
+    )
+
     with gr.Accordion("Detection Parameters", open=True):
         with gr.Row():
             wide_thr = gr.Slider(
-                minimum=0.1, maximum=0.95, value=0.50, step=0.05,
-                label="HOG Threshold (wide_thr)",
-                info="HOG cosine similarity threshold. Lower = more candidates.",
+                minimum=0.05, maximum=0.95, value=0.50, step=0.05,
+                label="Score Threshold (wide_thr)",
+                info="Similarity threshold. Lower = more candidates. (HOG default: 0.50, TM default: 0.25)",
             )
             nms_iou = gr.Slider(
                 minimum=0.1, maximum=0.8, value=0.35, step=0.05,
@@ -155,20 +190,21 @@ with gr.Blocks(title="Part Detector HOG") as demo:
             top_k = gr.Slider(
                 minimum=5, maximum=50, value=30, step=1,
                 label="Top K",
-                info="Max number of HOG candidates sent to VLM.",
+                info="Max number of candidates sent to VLM.",
             )
             stride = gr.Slider(
                 minimum=0.05, maximum=0.5, value=0.25, step=0.05,
-                label="Stride Ratio",
+                label="Stride Ratio (HOG only)",
                 info="Stride = window_size * ratio. Smaller = more precise but slower.",
+                visible=True,
             )
 
     with gr.Accordion("VLM Settings", open=False):
         with gr.Row():
             no_vlm = gr.Checkbox(
-                label="HOG only (skip VLM)",
+                label="Skip VLM",
                 value=False,
-                info="Skip VLM verification, use HOG results only.",
+                info="Skip VLM verification, use detection results only.",
             )
             api_key = gr.Textbox(
                 label="Gemini API Key",
@@ -189,9 +225,16 @@ with gr.Blocks(title="Part Detector HOG") as demo:
         interactive=False,
     )
 
+    # Mode change -> update defaults
+    mode_radio.change(
+        fn=on_mode_change,
+        inputs=[mode_radio],
+        outputs=[wide_thr, stride],
+    )
+
     detect_btn.click(
         fn=detect,
-        inputs=[base_input, ref_input, wide_thr, nms_iou, top_k, stride, no_vlm, api_key],
+        inputs=[base_input, ref_input, mode_radio, wide_thr, nms_iou, top_k, stride, no_vlm, api_key],
         outputs=[result_output, log_output],
     )
 
