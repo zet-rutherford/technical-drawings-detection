@@ -1,13 +1,3 @@
-"""
-Thay thế Template Matching bằng HOG descriptor + multi-scale sliding window.
-HOG capture shape/edge distribution → phù hợp cho line-art / bản vẽ kỹ thuật.
-
-Usage:
-    python src/part_detector_hog.py --base base.png --ref ref.png
-    python src/part_detector_hog.py --base base.png --ref ref.png --no_vlm
-    python src/part_detector_hog.py --base base.png --ref ref.png --api_key AIza...
-"""
-
 import argparse, sys, time, json, base64, urllib.request, urllib.error, os, re
 
 GEMINI_API_KEY = ""
@@ -574,7 +564,7 @@ def parse_args():
     p.add_argument("--api_key", default=None,
         help="Google Gemini API key (hoặc env GEMINI_API_KEY)")
     g = p.add_argument_group("Detection")
-    g.add_argument("--top_k",    type=int,   default=15,
+    g.add_argument("--top_k",    type=int,   default=30,
         help="Số candidates từ HOG gửi VLM (default: 15)")
     g.add_argument("--wide_thr", type=float, default=0.50,
         help="HOG cosine similarity threshold (default: 0.50)")
@@ -611,7 +601,7 @@ def main():
             sys.exit(1)
 
     print(f"\n{'═'*62}")
-    print(f"  Part Detector v7  —  HOG + {'VLM' if not args.no_vlm else 'only'}")
+    print(f" Technical Drawing Detection —  HOG + {'VLM' if not args.no_vlm else 'only'}")
     print(f"{'═'*62}")
 
     t_total = time.time()
