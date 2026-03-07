@@ -9,24 +9,14 @@ import gradio as gr
 
 from part_detector_hog import (
     hog_stage,
-    vlm_stage as hog_vlm_stage,
+    smart_cliff as hog_smart_cliff,
     draw_results as hog_draw_results,
 )
 from part_detector_tm import (
     tm_stage,
-    vlm_stage as tm_vlm_stage,
+    smart_cliff as tm_smart_cliff,
     draw_results as tm_draw_results,
 )
-
-
-def smart_cliff(sc, decay=0.52, min_gap=0.28):
-    if not sc:
-        return 0
-    above = [s for s in sc if s >= sc[0] * decay]
-    for k in range(len(above) - 1):
-        if (above[k] - above[k + 1]) / (above[k] + 1e-6) >= min_gap:
-            return k + 1
-    return len(above)
 
 
 def detect(
@@ -37,8 +27,6 @@ def detect(
     nms_iou,
     top_k,
     stride,
-    no_vlm,
-    api_key,
 ):
     """Run detection pipeline, return result image + logs."""
     if base_image is None or ref_image is None:
@@ -46,13 +34,6 @@ def detect(
 
     base_img = cv2.cvtColor(base_image, cv2.COLOR_RGB2BGR)
     ref_img = cv2.cvtColor(ref_image, cv2.COLOR_RGB2BGR)
-
-    effective_key = api_key.strip() if api_key else os.environ.get("GEMINI_API_KEY", "")
-    if not no_vlm and not effective_key:
-        return None, (
-            "[ERROR] Gemini API key required for VLM verification.\n"
-            "Enter an API key or enable 'Skip VLM'."
-        )
 
     logs = []
 
@@ -87,24 +68,14 @@ def detect(
 
     log(f"[{mode_label}] Done — {len(boxes)} candidates ({time.time()-t1:.1f}s)")
 
-    vlm_results = None
-    vlm_stage_fn = hog_vlm_stage if use_hog else tm_vlm_stage
     draw_fn = hog_draw_results if use_hog else tm_draw_results
+    smart_cliff = hog_smart_cliff if use_hog else tm_smart_cliff
 
-    if no_vlm:
-        c = smart_cliff(scores)
-        boxes = boxes[:c]
-        scores = scores[:c]
-        log(f"[{mode_label}] After cliff filter -> {len(boxes)} matches")
-
-    elif boxes:
-        log(f"[VLM] Verifying {len(boxes)} candidates...")
-        t2 = time.time()
-        boxes, scores, vlm_results = vlm_stage_fn(
-            base_img, ref_img, boxes, scores, rw_b, rh_b,
-            api_key=effective_key,
-        )
-        log(f"[VLM] Done — {len(boxes)} verified ({time.time()-t2:.1f}s)")
+    # Smart cliff filter
+    c = smart_cliff(scores)
+    boxes = boxes[:c]
+    scores = scores[:c]
+    log(f"[{mode_label}] After cliff filter -> {len(boxes)} matches")
 
     log(f"[TOTAL] {time.time()-t_total:.1f}s")
 
@@ -127,7 +98,7 @@ def detect(
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         output_path = f.name
 
-    draw_fn(base_img, ref_img, boxes, scores, output_path, vlm_results)
+    draw_fn(base_img, ref_img, boxes, scores, output_path)
 
     result_img = cv2.imread(output_path)
     result_rgb = cv2.cvtColor(result_img, cv2.COLOR_BGR2RGB)
@@ -190,27 +161,13 @@ with gr.Blocks(title="Technical Drawing Detection") as demo:
             top_k = gr.Slider(
                 minimum=5, maximum=50, value=30, step=1,
                 label="Top K",
-                info="Max number of candidates sent to VLM.",
+                info="Max number of candidates before filtering.",
             )
             stride = gr.Slider(
                 minimum=0.05, maximum=0.5, value=0.25, step=0.05,
                 label="Stride Ratio (HOG only)",
                 info="Stride = window_size * ratio. Smaller = more precise but slower.",
                 visible=True,
-            )
-
-    with gr.Accordion("VLM Settings", open=False):
-        with gr.Row():
-            no_vlm = gr.Checkbox(
-                label="Skip VLM",
-                value=True,
-                info="Skip VLM verification, use detection results only.",
-            )
-            api_key = gr.Textbox(
-                label="Gemini API Key",
-                type="password",
-                placeholder="AIza... (or set env GEMINI_API_KEY)",
-                info="Leave empty if GEMINI_API_KEY env var is set.",
             )
 
     detect_btn = gr.Button("Detect", variant="primary", size="lg")
@@ -234,7 +191,7 @@ with gr.Blocks(title="Technical Drawing Detection") as demo:
 
     detect_btn.click(
         fn=detect,
-        inputs=[base_input, ref_input, mode_radio, wide_thr, nms_iou, top_k, stride, no_vlm, api_key],
+        inputs=[base_input, ref_input, mode_radio, wide_thr, nms_iou, top_k, stride],
         outputs=[result_output, log_output],
     )
 

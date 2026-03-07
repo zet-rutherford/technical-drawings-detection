@@ -1,6 +1,5 @@
-import argparse, sys, time, json, base64, urllib.request, urllib.error, os, re
+import argparse, sys, time, os
 
-GEMINI_API_KEY = ""
 from pathlib import Path
 
 import cv2
@@ -28,10 +27,6 @@ def to_gray(img):
 def enhance(gray):
     return cv2.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4)).apply(gray)
 
-def img_to_b64(img_bgr, quality=90):
-    _, buf = cv2.imencode('.jpg', img_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
-    return base64.b64encode(buf).decode()
-
 def nms_xywh(boxes, scores, iou_thr=0.35):
     if not boxes: return [], []
     boxes  = np.array(boxes,  dtype=float)
@@ -46,6 +41,15 @@ def nms_xywh(boxes, scores, iou_thr=0.35):
         iou=inter/(areas[i]+areas[order[1:]]-inter+1e-6)
         order=order[1:][iou<iou_thr]
     return boxes[keep].astype(int).tolist(), scores[keep].tolist()
+
+
+def smart_cliff(sc, decay=0.52, min_gap=0.28):
+    if not sc: return 0
+    above = [s for s in sc if s >= sc[0] * decay]
+    for k in range(len(above)-1):
+        if (above[k]-above[k+1])/(above[k]+1e-6) >= min_gap:
+            return k+1
+    return len(above)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -118,303 +122,10 @@ def tm_stage(base_img, ref_img, wide_thr=0.25, nms_iou=0.35, top_k=15):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  STAGE 2 — VLM BATCH VERIFICATION
-# ══════════════════════════════════════════════════════════════════════
-
-def crop_candidate(base_img, box, rw_b, rh_b, context_mult=2.0, target_size=512):
-    """
-    Crop candidate từ base image với context xung quanh, vẽ red box, resize lên target_size.
-    Trả về ảnh BGR.
-    """
-    bh, bw = base_img.shape[:2]
-    x, y, w, h = box
-    MX = int(rw_b * context_mult)
-    MY = int(rh_b * context_mult)
-    x1 = max(0, x - MX); y1 = max(0, y - MY)
-    x2 = min(bw, x + w + MX); y2 = min(bh, y + h + MY)
-
-    img = base_img if len(base_img.shape) == 3 else cv2.cvtColor(base_img, cv2.COLOR_GRAY2BGR)
-    crop = img[y1:y2, x1:x2].copy()
-    bx, by = x - x1, y - y1
-    cv2.rectangle(crop, (bx, by), (bx + w, by + h), (0, 0, 255), 3)
-
-    # Resize giữ aspect ratio, pad to square
-    ch, cw = crop.shape[:2]
-    scale = target_size / max(ch, cw)
-    new_w, new_h = int(cw * scale), int(ch * scale)
-    resized = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_AREA)
-    canvas = np.full((target_size, target_size, 3), 255, np.uint8)
-    oy, ox = (target_size - new_h) // 2, (target_size - new_w) // 2
-    canvas[oy:oy+new_h, ox:ox+new_w] = resized
-    return canvas
-
-
-def prepare_ref_image(ref_img, target_size=512):
-    """Resize ref image lên target_size, giữ aspect ratio, pad trắng."""
-    img = ref_img if len(ref_img.shape) == 3 else cv2.cvtColor(ref_img, cv2.COLOR_GRAY2BGR)
-    rh, rw = img.shape[:2]
-    scale = target_size / max(rh, rw)
-    new_w, new_h = int(rw * scale), int(rh * scale)
-    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
-    canvas = np.full((target_size, target_size, 3), 255, np.uint8)
-    oy, ox = (target_size - new_h) // 2, (target_size - new_w) // 2
-    canvas[oy:oy+new_h, ox:ox+new_w] = resized
-    return canvas
-
-
-def call_vlm_single(ref_b64, cand_b64, cand_id, ref_description, api_key,
-                    positive_b64=None, negative_b64=None):
-    system_prompt = f"""You are a strict reviewer of technical/mechanical engineering drawings.
-You will receive a REFERENCE part image and a CANDIDATE region image.
-The reference part is: "{ref_description}"
-Decide if the candidate (inside RED BOX) is the SAME component as the reference.
-
-Rules:
-- KEEP only if it is truly the same component (different view/scale/mirror is OK)
-- REMOVE if: different component, sub-part, table/text/BOM, empty space, or just similar shape but different function
-- A simple rectangle or block without the reference's distinctive features → REMOVE
-
-Reply ONLY with JSON (reason under 15 words):
-{{"id": N, "keep": true, "reason": "same part from side view"}}
-or
-{{"id": N, "keep": false, "reason": "different component"}}"""
-
-    contents = []
-
-    # Few-shot example 1: POSITIVE (candidate #1 from TM = best match)
-    if positive_b64:
-        contents.append({
-            "role": "user",
-            "parts": [
-                {"inline_data": {"mime_type": "image/jpeg", "data": ref_b64}},
-                {"inline_data": {"mime_type": "image/jpeg", "data": positive_b64}},
-                {"text": "Is this candidate the same component as the reference?"}
-            ]
-        })
-        contents.append({
-            "role": "model",
-            "parts": [{"text": '{"id": 0, "keep": true, "reason": "same component, matching features"}'}]
-        })
-
-    # Few-shot example 2: NEGATIVE (candidate from TM = bad match)
-    if negative_b64:
-        contents.append({
-            "role": "user",
-            "parts": [
-                {"inline_data": {"mime_type": "image/jpeg", "data": ref_b64}},
-                {"inline_data": {"mime_type": "image/jpeg", "data": negative_b64}},
-                {"text": "Is this candidate the same component as the reference?"}
-            ]
-        })
-        contents.append({
-            "role": "model",
-            "parts": [{"text": '{"id": 0, "keep": false, "reason": "different component, not matching"}'}]
-        })
-
-    # Actual query
-    contents.append({
-        "role": "user",
-        "parts": [
-            {"inline_data": {"mime_type": "image/jpeg", "data": ref_b64}},
-            {"inline_data": {"mime_type": "image/jpeg", "data": cand_b64}},
-            {"text": f"Is candidate #{cand_id} the same component as the reference?"}
-        ]
-    })
-
-    payload = {
-        "system_instruction": {"parts": [{"text": system_prompt}]},
-        "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": 1024,
-            "temperature": 0.1,
-        }
-    }
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key={api_key}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        result = json.loads(resp.read())
-
-    candidate = result.get('candidates', [{}])[0]
-    parts = candidate.get('content', {}).get('parts', [])
-    text = ""
-    for part in parts:
-        if 'text' in part and not part.get('thought'):
-            text += part['text']
-    text = text.strip()
-
-    if not text:
-        raw = json.dumps(candidate, ensure_ascii=False)[:300]
-        raise ValueError(f"Empty response. finishReason={candidate.get('finishReason','?')} raw={raw}")
-
-    # Parse JSON — tìm { ... }
-    start = text.find('{')
-    if start == -1:
-        raise ValueError(f"No JSON found: {text[:200]}")
-
-    json_str = text[start:]
-    end = json_str.rfind('}')
-    if end != -1:
-        json_str = json_str[:end+1]
-    else:
-        if json_str.count('"') % 2 == 1:
-            json_str += '"}'
-        else:
-            json_str += '}'
-
-    try:
-        parsed = json.loads(json_str)
-    except json.JSONDecodeError:
-        keep_val = re.search(r'"keep"\s*:\s*(true|false)', text, re.IGNORECASE)
-        reason_val = re.search(r'"reason"\s*:\s*"([^"]*)', text)
-        parsed = {
-            "id": cand_id,
-            "keep": keep_val.group(1).lower() == "true" if keep_val else False,
-            "reason": reason_val.group(1) if reason_val else "",
-        }
-        return parsed
-
-    parsed.setdefault("id", cand_id)
-    parsed.setdefault("keep", False)
-    parsed.setdefault("reason", "")
-    return parsed
-
-
-def describe_reference(ref_b64, api_key):
-    prompt = """This image is a REFERENCE PART extracted from a technical/mechanical engineering drawing.
-
-Describe this component in ONE short sentence (max 20 words).
-Focus on: what type of mechanical component is this? (e.g. "cross-section of a wheel showing rim, spokes and hub", "threaded hole with center crosshair mark", "hexagonal bolt head", "bearing housing")
-
-Reply with ONLY the description text, nothing else."""
-
-    payload = {
-        "contents": [{"parts": [
-            {"inline_data": {"mime_type": "image/jpeg", "data": ref_b64}},
-            {"text": prompt}
-        ]}],
-        "generationConfig": {"maxOutputTokens": 100, "temperature": 0.1}
-    }
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"}, method="POST"
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        result = json.loads(resp.read())
-
-    parts = result.get('candidates', [{}])[0].get('content', {}).get('parts', [])
-    text = ""
-    for part in parts:
-        if 'text' in part and not part.get('thought'):
-            text += part['text']
-    return text.strip() or "mechanical component"
-
-
-def vlm_stage(base_img, ref_img, boxes, scores, rw_b, rh_b,
-              api_key, min_confidence=0.60, save_grid_path=None):
-    """
-    Stage 2: VLM per-candidate verification.
-    Step 1: Describe reference part (1 API call)
-    Step 2: Compare each candidate against reference (N API calls)
-    Returns: (verified_boxes, verified_scores, vlm_results)
-    """
-    if not boxes: return [], [], []
-
-    n = len(boxes)
-
-    # Prepare reference image
-    ref_resized = prepare_ref_image(ref_img)
-    ref_b64 = img_to_b64(ref_resized, quality=92)
-
-    # Step 1: Describe reference
-    print(f"\n[VLM] Step 1: Analyzing reference part...")
-    try:
-        ref_desc = describe_reference(ref_b64, api_key)
-    except Exception as e:
-        print(f"[VLM] Failed to describe ref: {e}")
-        ref_desc = "mechanical component"
-    print(f"[VLM] Reference = \"{ref_desc}\"")
-
-    # Step 2: Build few-shot examples from TM candidates
-    # Positive = candidate #1 (highest TM score, most likely correct)
-    # Negative = candidate with lowest TM score (most likely wrong)
-    print(f"[VLM] Step 2: Building few-shot examples...")
-    pos_img = crop_candidate(base_img, boxes[0], rw_b, rh_b)
-    positive_b64 = img_to_b64(pos_img, quality=92)
-
-    # Pick negative: last candidate (lowest TM), or one from the tail
-    neg_idx = len(boxes) - 1
-    neg_img = crop_candidate(base_img, boxes[neg_idx], rw_b, rh_b)
-    negative_b64 = img_to_b64(neg_img, quality=92)
-    print(f"[VLM] Positive example: #{1} (tm={scores[0]:.3f})")
-    print(f"[VLM] Negative example: #{neg_idx+1} (tm={scores[neg_idx]:.3f})")
-
-    # Step 3: Compare each candidate
-    print(f"[VLM] Step 3: Verifying {n} candidates...\n")
-
-    if save_grid_path:
-        debug_dir = Path(save_grid_path).parent / "vlm_debug"
-        debug_dir.mkdir(exist_ok=True)
-        cv2.imwrite(str(debug_dir / "ref.jpg"), ref_resized)
-        cv2.imwrite(str(debug_dir / "fewshot_positive.jpg"), pos_img)
-        cv2.imwrite(str(debug_dir / "fewshot_negative.jpg"), neg_img)
-
-    vlm_results = []
-    print(f"  {'#':>3}  {'verdict':>8}  reason")
-    print("  " + "─" * 62)
-
-    verified_boxes = []
-    verified_scores = []
-
-    for i, ((x, y, w, h), tm_score) in enumerate(zip(boxes, scores)):
-        cand_id = i + 1
-        cand_img = crop_candidate(base_img, [x, y, w, h], rw_b, rh_b)
-        cand_b64 = img_to_b64(cand_img, quality=92)
-
-        if save_grid_path:
-            cv2.imwrite(str(debug_dir / f"cand_{cand_id:02d}.jpg"), cand_img)
-
-        try:
-            item = call_vlm_single(
-                ref_b64, cand_b64, cand_id, ref_desc, api_key,
-                positive_b64=positive_b64,
-                negative_b64=negative_b64,
-            )
-        except urllib.error.HTTPError as e:
-            print(f"  #{cand_id:>2}  ERROR   HTTP {e.code}")
-            try: e.read()
-            except: pass
-            continue
-        except Exception as e:
-            print(f"  #{cand_id:>2}  ERROR   {e}")
-            continue
-
-        vlm_results.append(item)
-        keep = item.get('keep', False)
-        reason = item.get('reason', '')
-        sym = "✓ KEEP " if keep else "✗ REMOVE"
-        print(f"  #{cand_id:>2}  {sym}  {reason}")
-
-        if keep:
-            verified_boxes.append(boxes[i])
-            verified_scores.append(tm_score)
-
-    print(f"\n[VLM] Accepted: {len(verified_boxes)} / {n}")
-    return verified_boxes, verified_scores, vlm_results
-
-
-# ══════════════════════════════════════════════════════════════════════
 #  VISUALIZATION
 # ══════════════════════════════════════════════════════════════════════
 
-def draw_results(base_img, ref_img, boxes, scores, output_path, vlm_results=None):
+def draw_results(base_img, ref_img, boxes, scores, output_path):
     base_rgb = cv2.cvtColor(base_img, cv2.COLOR_BGR2RGB)
     ref_rgb  = cv2.cvtColor(ref_img,  cv2.COLOR_BGR2RGB)
 
@@ -426,13 +137,12 @@ def draw_results(base_img, ref_img, boxes, scores, output_path, vlm_results=None
     ax_r.set_title("Reference Part", color="#58a6ff", fontsize=12, fontweight="bold", pad=8)
     for sp in ax_r.spines.values():
         sp.set_visible(True); sp.set_edgecolor("#58a6ff"); sp.set_linewidth(2)
-    stage = "TM + VLM" if vlm_results else "TM only"
-    ax_r.text(0.5, -0.04, stage, transform=ax_r.transAxes,
+    ax_r.text(0.5, -0.04, "TM", transform=ax_r.transAxes,
               ha="center", color="#8b949e", fontsize=9)
 
     ax_b = fig.add_subplot(gs[1])
     ax_b.imshow(base_rgb); ax_b.axis("off")
-    ax_b.set_title(f"Detected Matches  ({len(boxes)} found)  [{stage}]",
+    ax_b.set_title(f"Detected Matches  ({len(boxes)} found)  [TM]",
                    color="#58a6ff", fontsize=12, fontweight="bold", pad=8)
 
     s_arr = np.array(scores) if scores else np.array([0.5])
@@ -464,19 +174,14 @@ def draw_results(base_img, ref_img, boxes, scores, output_path, vlm_results=None
     print(f"[INFO] Result → {output_path}")
 
 
-def print_table(boxes, scores, vlm_results=None):
-    reasons = {}
-    if vlm_results:
-        for item in vlm_results:
-            if item.get('keep'):
-                reasons[item['id']-1] = item.get('reason','')
-    print("\n" + "═"*76)
-    print(f"  {'#':<4} {'Score':>7}   {'x':>5} {'y':>5}   {'w':>4} {'h':>4}   VLM reason")
-    print("─"*76)
+def print_table(boxes, scores):
+    print("\n" + "═"*66)
+    print(f"  {'#':<4} {'Score':>7}   {'x':>5} {'y':>5}   {'w':>4} {'h':>4}")
+    print("─"*66)
     for i,((x,y,w,h),s) in enumerate(
             sorted(zip(boxes,scores),key=lambda t:t[1],reverse=True),1):
-        print(f"  {i:<4} {s:>7.4f}   {x:>5} {y:>5}   {w:>4} {h:>4}   {reasons.get(i-1,'')}")
-    print("═"*76 + "\n")
+        print(f"  {i:<4} {s:>7.4f}   {x:>5} {y:>5}   {w:>4} {h:>4}")
+    print("═"*66 + "\n")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -485,97 +190,61 @@ def print_table(boxes, scores, vlm_results=None):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Part Detector v6 — TM + VLM Verify",
+        description="Part Detector — Template Matching",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__)
     p.add_argument("--base",    required=True)
     p.add_argument("--ref",     required=True)
     p.add_argument("--output",  default="output_detection.png")
-    p.add_argument("--api_key", default=None,
-        help="Google Gemini API key (hoặc env GEMINI_API_KEY)")
     g = p.add_argument_group("Detection")
-    g.add_argument("--top_sift",  type=int,   default=15,
-        help="Số candidates từ SIFT gửi VLM (default: 15)")
-    g.add_argument("--wide_thr",  type=float, default=0.25,
-        help="SIFT threshold (default: 0.25). Hạ để bắt occluded parts.")
-    g.add_argument("--nms_iou",   type=float, default=0.35)
-    g.add_argument("--vlm_conf",  type=float, default=0.60,
-        help="Min VLM confidence để accept (default: 0.60)")
-    g.add_argument("--no_vlm",    action="store_true",
-        help="Chỉ SIFT, không gọi VLM")
-    g.add_argument("--save_grid", action="store_true",
-        help="Lưu ref + candidate crops vào vlm_debug/ để debug")
+    g.add_argument("--top_k",    type=int,   default=15,
+        help="Số candidates tối đa (default: 15)")
+    g.add_argument("--wide_thr", type=float, default=0.25,
+        help="TM threshold (default: 0.25). Hạ để bắt occluded parts.")
+    g.add_argument("--nms_iou",  type=float, default=0.35)
     return p.parse_args()
 
 
 def main():
     args = parse_args()
-    api_key = (
-        args.api_key
-        or (GEMINI_API_KEY if GEMINI_API_KEY != "YOUR_GEMINI_API_KEY_HERE" else None)
-        or os.environ.get("GEMINI_API_KEY")
-    )
-    if not api_key and not args.no_vlm:
-        print("[ERROR] Cần API key:")
-        print("  Điền GEMINI_API_KEY ở đầu file part_detector.py")
-        print("  hoặc --api_key AIza...")
-        print("  hoặc --no_vlm")
-        sys.exit(1)
 
-    for attr in ("base","ref"):
-        if not Path(getattr(args,attr)).exists():
-            print(f"[ERROR] File không tồn tại: {getattr(args,attr)}"); sys.exit(1)
+    for attr in ("base", "ref"):
+        if not Path(getattr(args, attr)).exists():
+            print(f"[ERROR] File không tồn tại: {getattr(args, attr)}")
+            sys.exit(1)
 
     print(f"\n{'═'*62}")
-    print(f"  Part Detector v6  —  SIFT + {'VLM' if not args.no_vlm else 'only'}")
+    print(f"  Part Detector — Template Matching")
     print(f"{'═'*62}")
 
     t_total = time.time()
     base_img = load_cv2(args.base)
     ref_img  = load_cv2(args.ref)
 
-    # Stage 1
+    # Stage 1: TM
     t1 = time.time()
-    boxes, scores, rw_b, rh_b = sift_stage(
+    boxes, scores, rw_b, rh_b = tm_stage(
         base_img, ref_img,
         wide_thr=args.wide_thr,
         nms_iou=args.nms_iou,
-        top_k=args.top_sift)
-    print(f"[TIME] SIFT: {time.time()-t1:.1f}s")
+        top_k=args.top_k)
+    print(f"[TIME] TM: {time.time()-t1:.1f}s")
 
-    vlm_results = None
-
-    if args.no_vlm:
-        def smart_cliff(sc, decay=0.52, min_gap=0.28):
-            if not sc: return 0
-            above=[s for s in sc if s>=sc[0]*decay]
-            for k in range(len(above)-1):
-                if (above[k]-above[k+1])/(above[k]+1e-6)>=min_gap: return k+1
-            return len(above)
-        c=smart_cliff(scores); boxes=boxes[:c]; scores=scores[:c]
-
-    elif boxes:
-        # Stage 2
-        grid_path=(Path(args.output).parent/"vlm_grid.jpg") if args.save_grid else None
-        t2=time.time()
-        boxes, scores, vlm_results = vlm_stage(
-            base_img, ref_img, boxes, scores, rw_b, rh_b,
-            api_key=api_key,
-            min_confidence=args.vlm_conf,
-            save_grid_path=grid_path)
-        print(f"[TIME] VLM: {time.time()-t2:.1f}s")
+    # Smart cliff filter
+    c = smart_cliff(scores)
+    boxes = boxes[:c]
+    scores = scores[:c]
 
     print(f"[TIME] Total: {time.time()-t_total:.1f}s")
 
     if not boxes:
         print("\n[WARN] Không tìm thấy match nào.")
-        print("  --wide_thr 0.20   (SIFT threshold thấp hơn)")
-        print("  --vlm_conf 0.45   (VLM confidence thấp hơn)")
-        print("  --top_sift 20     (gửi nhiều candidates hơn)")
+        print("  --wide_thr 0.20   (TM threshold thấp hơn)")
+        print("  --top_k 20        (gửi nhiều candidates hơn)")
         sys.exit(0)
 
-    print_table(boxes, scores, vlm_results)
-    draw_results(base_img, ref_img, boxes, scores, args.output, vlm_results)
+    print_table(boxes, scores)
+    draw_results(base_img, ref_img, boxes, scores, args.output)
     print("[DONE] ✓\n")
 
 
